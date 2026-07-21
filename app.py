@@ -148,3 +148,27 @@ if errors:
     with st.expander(f"⚠️ {len(errors)} player(s) could not be loaded"):
         for e in errors:
             st.write(f"**#{e.player.number}** — {e.error}")
+
+with st.expander("🔧 Diagnostics (per-player fetch details)"):
+    st.caption(
+        "If the table is empty, this shows why: HTTP status, whether the page "
+        "was fetched, whether the 'Upcoming Events' section was located, and how "
+        "many events were parsed for each player."
+    )
+    diag = []
+    for r in results:
+        d = r.debug or {}
+        diag.append(
+            {
+                "PDGA #": r.player.number,
+                "Name": r.player.name or "—",
+                "OK": r.ok,
+                "HTTP": d.get("http_status", ""),
+                "HTML bytes": d.get("html_len", ""),
+                "Section found": d.get("label_found", ""),
+                "Fallback": d.get("fallback_used", ""),
+                "Events": d.get("parsed_events", "" if not r.ok else 0),
+                "Error": r.error or "",
+            }
+        )
+    st.dataframe(pd.DataFrame(diag), hide_index=True, use_container_width=True)

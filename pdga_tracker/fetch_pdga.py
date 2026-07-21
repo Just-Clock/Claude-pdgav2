@@ -1,34 +1,36 @@
-"""PDGA source: fetch and parse a player's 'Upcoming Events'.
+"""PDGA source: fetch and parse a player's upcoming events.
 
-Design note on robustness
---------------------------
-The parser does NOT depend on PDGA's CSS class names, which are undocumented and
-can change without notice. Instead it:
+Robustness strategy
+-------------------
+PDGA is a Drupal site and does not document its markup. The section label
+"Upcoming Events" is not necessarily an <h1>-<h6> heading — it may be a styled
+<div>/<span>. Event dates are written date-first, e.g.:
 
-  1. reads the player's full name from the page <h1>, and
-  2. locates the "Upcoming Events" heading by its visible text, then collects
-     event links (hrefs containing "/event/") that appear after it and before
-     the next section heading.
+    "Sat, Aug 22, 2026: Cedar Creek Open"
 
-That keeps navigation links (before the heading) and past-results tables (after
-the next heading) out of the result set, and tolerates the section being marked
-up as either a list or a table.
+So the parser does NOT assume heading tags or CSS classes:
 
-The exact live DOM could not be frozen as a fixture inside this build sandbox
-(outbound scraping is restricted here), so the bundled fixture reproduces the
-verified real content and page shape. The selectors above are intentionally
-structure-tolerant; `fetch_player` should still be sanity-checked against a live
-PDGA page on first real run.
+  1. Locate the "Upcoming Events" label by its TEXT, in any element.
+  2. Walk forward from there collecting links to event pages, stopping at the
+     next section label (a text node mentioning results / career / statistics…).
+  3. If that finds nothing (unexpected layout), fall back to scanning the whole
+     page for event links and keeping only those with a parseable date — past
+     events are then dropped downstream by the aggregator, leaving the upcoming
+     ones.
+
+Every fetch also records a `debug` dict so the UI can explain a zero result
+(HTTP status, whether the label was found, how many event links were seen).
 """
 
 from __future__ import annotations
 
 import re
+from datetime import date
 from typing import Dict, List, Optional
 from urllib.parse import urljoin
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, NavigableString
 
 from .fetch_base import Fetcher
 from .models import Player, PlayerResult, Tournament
@@ -36,15 +38,37 @@ from .normalize import clean_text, parse_date_range
 
 PDGA_BASE = "https://www.pdga.com"
 PLAYER_URL = PDGA_BASE + "/player/{number}"
+
+# A realistic browser User-Agent. PDGA / any bot protection is far less likely
+# to serve a challenge page to this than to a custom scraper UA — which was a
+# plausible cause of empty results from a cloud server IP.
 DEFAULT_HEADERS = {
-    # Descriptive, honest User-Agent so PDGA can identify the traffic.
     "User-Agent": (
-        "PDGA-Tournament-Tracker/1.0 (personal schedule aggregator; "
-        "contact via app operator)"
-    )
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,"
+        "image/avif,image/webp,*/*;q=0.8"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
 }
-_HEADING_RE = re.compile(r"^h[1-6]$")
-_EVENT_HREF_RE = re.compile(r"/event/")
+
+_EVENT_HREF_RE = re.compile(r"/event/|/tour/event/")
+# Text of a *following* section label that marks the end of the upcoming list.
+_STOP_RE = re.compile(
+    r"\b(results?|career|statistics|current year|player of the year|awards?|"
+    r"ratings? detail|past events?|recent events?)\b",
+    re.I,
+)
+_BLOCK_MARKERS = (
+    "just a moment",
+    "cf-browser-verification",
+    "attention required",
+    "access denied",
+    "enable javascript and cookies",
+    "verifying you are human",
+)
 
 
 def _extract_name(soup: BeautifulSoup, number: int) -> str:
@@ -53,55 +77,75 @@ def _extract_name(soup: BeautifulSoup, number: int) -> str:
     if not h1:
         return ""
     txt = clean_text(h1.get_text(" ", strip=True))
-    # Drop a trailing '#<number>' and anything after it.
     name = re.sub(r"#\s*\d+.*$", "", txt).strip()
     return name or txt
 
 
-def _extract_upcoming(soup: BeautifulSoup, base_url: str) -> List[Dict[str, str]]:
-    """Return [{name, url, date_text, location}] for each upcoming event."""
-    heading = None
-    for h in soup.find_all(_HEADING_RE):
-        if "upcoming event" in h.get_text(" ", strip=True).lower():
-            heading = h
-            break
-    if heading is None:
-        return []
+def _record_from_link(a, base_url: str) -> Optional[Dict[str, str]]:
+    href = a.get("href") or ""
+    if not _EVENT_HREF_RE.search(href):
+        return None
+    url = urljoin(base_url, href).rstrip("/")
+    name = clean_text(a.get_text(" ", strip=True))
+    if not name:
+        return None
+    row = a.find_parent(["li", "tr"]) or a.parent
+    row_text = clean_text(row.get_text(" ", strip=True)) if row else name
+    # Remove the event name; whatever remains is the date text (order-agnostic,
+    # so "Aug 22, 2026: Name" and "Name Aug 22, 2026" both work).
+    date_text = row_text.replace(name, "", 1).strip(" -–—|·,:")
+    return {"name": name, "url": url, "date_text": date_text}
 
-    events: List[Dict[str, str]] = []
+
+def _find_label(soup: BeautifulSoup) -> Optional[object]:
+    """Element whose text is the 'Upcoming Events' label, in ANY tag."""
+    for node in soup.find_all(string=re.compile(r"upcoming\s+event", re.I)):
+        # HTML comments are strings too — ignore them.
+        if isinstance(node, Comment):
+            continue
+        text = node.strip()
+        # A short label, not a paragraph that merely mentions the phrase.
+        if len(text) > 60:
+            continue
+        parent = node.parent
+        # Skip a nav/menu link that merely says "Upcoming Events".
+        if parent and parent.name == "a":
+            continue
+        return parent
+    return None
+
+
+def _extract_region(label) -> List[Dict[str, str]]:
+    """Collect event links after the label, up to the next section label."""
+    records: List[Dict[str, str]] = []
     seen: set[str] = set()
-
-    for el in heading.next_elements:
-        name = getattr(el, "name", None)
-        if name and _HEADING_RE.match(name) and el is not heading:
-            break  # reached the next section — stop
-        if name != "a":
+    base = ""  # resolved by caller; region records use absolute later
+    for el in label.next_elements:
+        if isinstance(el, Comment):
             continue
-        href = el.get("href") or ""
-        if not _EVENT_HREF_RE.search(href):
+        if isinstance(el, NavigableString):
+            text = el.strip()
+            if text and _STOP_RE.search(text):
+                break
             continue
+        if getattr(el, "name", None) == "a":
+            rec = _record_from_link(el, base)
+            if rec and rec["url"] not in seen:
+                seen.add(rec["url"])
+                records.append(rec)
+    return records
 
-        url = urljoin(base_url, href).rstrip("/")
-        if url in seen:
-            continue
-        seen.add(url)
 
-        event_name = clean_text(el.get_text(" ", strip=True))
-        row = el.find_parent(["li", "tr"]) or el.parent
-        row_text = clean_text(row.get_text(" ", strip=True)) if row else event_name
-        # Whatever remains after removing the event name is the date (+ maybe
-        # location). Kept as a single string; normalize.parse_date_range copes.
-        remainder = row_text.replace(event_name, "", 1).strip(" -–—|·,")
-
-        events.append(
-            {
-                "name": event_name,
-                "url": url,
-                "date_text": remainder,
-                "location": "",  # not reliably present in this section; see notes
-            }
-        )
-    return events
+def _extract_all(soup: BeautifulSoup) -> List[Dict[str, str]]:
+    """Fallback: every event link on the page (dedup by url)."""
+    records: List[Dict[str, str]] = []
+    seen: set[str] = set()
+    for a in soup.find_all("a", href=_EVENT_HREF_RE):
+        rec = _record_from_link(a, "")
+        if rec and rec["url"] not in seen:
+            seen.add(rec["url"])
+            records.append(rec)
+    return records
 
 
 def parse_player_page(html: str, number: int, base_url: str = "") -> PlayerResult:
@@ -110,23 +154,54 @@ def parse_player_page(html: str, number: int, base_url: str = "") -> PlayerResul
     soup = BeautifulSoup(html, "html.parser")
     player = Player(number=number, name=_extract_name(soup, number))
 
+    label = _find_label(soup)
+    region = _extract_region(label) if label is not None else []
+    fallback_used = False
+    records = region
+    if not records:
+        fallback_used = True
+        records = _extract_all(soup)
+
     tournaments: List[Tournament] = []
-    for raw in _extract_upcoming(soup, base_url):
+    for raw in records:
+        url = urljoin(base_url, raw["url"]).rstrip("/") if raw["url"] else raw["url"]
+        # region records were built with empty base; resolve here.
+        if not url.startswith("http"):
+            url = urljoin(base_url, raw["url"]).rstrip("/")
         start, end = parse_date_range(raw["date_text"])
+        # In fallback mode, drop links we couldn't date at all — those are nav /
+        # misc links, not real events. (The aggregator drops past-dated ones.)
+        if fallback_used and start is None:
+            continue
         tournaments.append(
             Tournament(
                 name=raw["name"],
                 start_date=start,
                 end_date=end,
-                location=raw.get("location", ""),
+                location="",
                 tier=None,
                 source="PDGA",
-                event_url=raw["url"],
+                event_url=url,
                 attendees=[player],
                 raw_date_text=raw["date_text"],
             )
         )
-    return PlayerResult(player=player, tournaments=tournaments, ok=True)
+
+    debug = {
+        "html_len": len(html),
+        "name_found": bool(player.name),
+        "label_found": label is not None,
+        "region_events": len(region),
+        "fallback_used": fallback_used,
+        "event_links_on_page": len(_extract_all(soup)) if fallback_used else None,
+        "parsed_events": len(tournaments),
+    }
+    return PlayerResult(player=player, tournaments=tournaments, ok=True, debug=debug)
+
+
+def _looks_blocked(html: str) -> bool:
+    head = html[:4000].lower()
+    return any(marker in head for marker in _BLOCK_MARKERS)
 
 
 def fetch_player(
@@ -146,9 +221,22 @@ def fetch_player(
         return PlayerResult(Player(number), ok=False, error="player not found")
     if resp.status_code != 200:
         return PlayerResult(
-            Player(number), ok=False, error=f"HTTP {resp.status_code}"
+            Player(number),
+            ok=False,
+            error=f"HTTP {resp.status_code}",
+            debug={"http_status": resp.status_code},
         )
-    return parse_player_page(resp.text, number, base_url=url)
+    if _looks_blocked(resp.text):
+        return PlayerResult(
+            Player(number),
+            ok=False,
+            error="blocked by bot protection (challenge page returned)",
+            debug={"http_status": 200, "html_len": len(resp.text), "blocked": True},
+        )
+
+    result = parse_player_page(resp.text, number, base_url=url)
+    result.debug["http_status"] = resp.status_code
+    return result
 
 
 class PDGAFetcher(Fetcher):

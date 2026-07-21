@@ -60,3 +60,6 @@ class PlayerResult:
     tournaments: List[Tournament] = field(default_factory=list)
     ok: bool = True
     error: Optional[str] = None
+    # Free-form diagnostics (http status, whether the section was found, link
+    # counts, etc.) surfaced in the UI when a fetch returns nothing useful.
+    debug: dict = field(default_factory=dict)

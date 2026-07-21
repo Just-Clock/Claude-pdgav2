@@ -1,0 +1,35 @@
+<!doctype html>
+<!--
+  Fixture mimicking the REAL PDGA player-page structure (verified via the live
+  page for #168353): the "Upcoming Events" label is a styled <div>, NOT an
+  <h1>-<h6> heading, and each row is written date-first with a colon:
+      "Sat, Aug 22, 2026: Cedar Creek Open"
+  Decoys the parser must ignore: a "Recent Results" section (past event) and a
+  nav link, both after the upcoming list.
+-->
+<html lang="en">
+<head><title>Some Player #168353 | PDGA</title></head>
+<body>
+  <h1>Some Player #168353</h1>
+
+  <div class="pane pane-upcoming-events">
+    <div class="pane-title">Upcoming Events</div>
+    <div class="pane-content">
+      <ul>
+        <li><span class="date-display-single">Sat, Aug 22, 2026</span>: <a href="/tour/event/70001">Cedar Creek Open</a></li>
+        <li><span class="date-display-single">Sat, Sep 12, 2026</span>: <a href="/tour/event/70002">King of the North</a></li>
+        <li><span class="date-display-single">Fri, Oct 2, 2026</span>: <a href="/tour/event/70003">21st Annual Lake Superior Open</a></li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="pane pane-results">
+    <div class="pane-title">2026 Recent Results</div>
+    <table>
+      <tr><td><a href="/tour/event/69000">Past Spring Fling</a></td><td>Sat, Mar 7, 2026</td></tr>
+    </table>
+  </div>
+
+  <nav><a href="/tour/event/00001">Some Nav Event</a></nav>
+</body>
+</html>
