@@ -1,0 +1,56 @@
+<!doctype html>
+<!--
+  Fixture reproducing the verified real content and shape of a PDGA player page
+  (Paul McBeth, #27523), including deliberate decoys the parser must ignore:
+    - a navigation event link BEFORE the "Upcoming Events" heading
+    - a past-results table AFTER the next section heading
+  Event names, hrefs and dates are the real upcoming events observed on the
+  live profile. CSS classes are intentionally omitted because the parser must
+  not depend on them.
+-->
+<html lang="en">
+<head><title>Paul McBeth #27523 | Professional Disc Golf Association</title></head>
+<body>
+  <nav>
+    <a href="/tour/event/00000">Featured: Some Nav Event</a>
+  </nav>
+
+  <h1>Paul McBeth #27523</h1>
+
+  <section>
+    <h2>Upcoming Events</h2>
+    <ul>
+      <li>
+        <a href="https://www.pdga.com/tour/event/96414">DGPT+ Ledgestone Open</a>
+        <span>Thu, Jul 30, 2026</span>
+      </li>
+      <li>
+        <a href="/tour/event/96415">DGPT - Discmania Challenge</a>
+        <span>Fri, Aug 7, 2026</span>
+      </li>
+      <li>
+        <a href="/tour/event/96416">DGPT - Doubles Championship at The Preserve</a>
+        <span>Fri, Aug 14, 2026</span>
+      </li>
+      <li>
+        <a href="/tour/event/97344">2026 PDGA Professional Disc Golf World Championships</a>
+        <span>Wed, Aug 26, 2026</span>
+      </li>
+      <li>
+        <a href="/tour/event/96417">DGPT - Open at Idlewild</a>
+        <span>Fri, Sep 4, 2026</span>
+      </li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>2026 Tournament Results</h2>
+    <table>
+      <tr>
+        <td><a href="/tour/event/95000">A Past Event That Must Be Ignored</a></td>
+        <td>Sat, Jan 3, 2026</td>
+      </tr>
+    </table>
+  </section>
+</body>
+</html>
